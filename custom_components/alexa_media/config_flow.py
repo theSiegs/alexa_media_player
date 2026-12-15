@@ -70,6 +70,7 @@ from .const import (
     CONF_SECURITYCODE,
     CONF_TOTP_REGISTER,
     CONF_USE_REPORTED_DOMAIN,
+    CONF_VOICE_SPEAKER,
     CONFIG_ENTRY_OPTION_KEYS,
     DATA_ALEXAMEDIA,
     DEFAULT_DEBUG,
@@ -77,6 +78,7 @@ from .const import (
     DEFAULT_HASS_URL,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
+    DEFAULT_VOICE_SPEAKER,
     DOMAIN,
     ISSUE_URL,
 )
@@ -1205,6 +1207,17 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                             self.config_entry,
                             CONF_EXTENDED_ENTITY_DISCOVERY,
                             DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                        ),
+                    ),
+                    bool,
+                ),
+                (
+                    vol.Optional(
+                        CONF_VOICE_SPEAKER,
+                        default=config_entry_option(
+                            self.config_entry,
+                            CONF_VOICE_SPEAKER,
+                            DEFAULT_VOICE_SPEAKER,
                         ),
                     ),
                     bool,

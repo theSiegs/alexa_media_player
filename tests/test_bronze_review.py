@@ -369,6 +369,8 @@ async def test_options_form_uses_precedence_and_returns_normalized_settings():
     form = await flow.async_step_init()
     defaults = form["data_schema"]({})
     expected = {k: v for k, v in SETTINGS.items() if k != "scan_interval"}
+    # Report who spoke is an options-only setting and off by default.
+    expected["voice_speaker"] = False
     assert defaults == {**expected, "include_devices": "Office"}
     result = await flow.async_step_init(
         {

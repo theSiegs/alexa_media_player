@@ -65,6 +65,7 @@ CONF_EXCLUDE_DEVICES = "exclude_devices"
 CONF_QUEUE_DELAY = "queue_delay"
 CONF_PUBLIC_URL = "public_url"
 CONF_EXTENDED_ENTITY_DISCOVERY = "extended_entity_discovery"
+CONF_VOICE_SPEAKER = "voice_speaker"
 CONF_SECURITYCODE = "securitycode"
 CONF_OTPSECRET = "otp_secret"
 CONF_OTPSECRET_REMOVE = "remove_otp_secret"
@@ -92,6 +93,7 @@ EXCEPTION_TEMPLATE = "An exception of type {0} occurred. Arguments:\n{1!r}"
 
 DEFAULT_DEBUG = False
 DEFAULT_EXTENDED_ENTITY_DISCOVERY = False
+DEFAULT_VOICE_SPEAKER = False
 DEFAULT_HASS_URL = "http://homeassistant.local:8123"
 DEFAULT_PUBLIC_URL = ""
 DEFAULT_QUEUE_DELAY = 1.5
@@ -146,6 +148,15 @@ LAST_CALLED_SUCCESS_PACE_S = 4.0  # post-success pacing to avoid hammering
 LAST_CALLED_LOOKBACK_MS = 60_000
 LAST_CALLED_ITEMS = 10
 LAST_CALLED_COALESCE_WINDOW_MS = 2000
+
+# Who spoke (Alexa voice ID), opt-in through CONF_VOICE_SPEAKER.
+# Amazon names the voice in the history 25-50 s after the record appears, so a
+# speaker still unnamed at first sight is read again at these ages (seconds).
+EVENT_VOICE_SPEAKER = "alexa_media_voice_speaker"
+VOICE_SPEAKER_CLUSTER_MS = 2000  # records of one utterance on several Echos
+VOICE_SPEAKER_FOLLOWUP_S = (30, 50, 75, 110)
+VOICE_SPEAKER_PENDING_MAX_MS = 120_000  # older unnamed utterances are unknown
+VOICE_SPEAKER_MAX_PENDING = 20
 
 # Tuning constants for notification retries
 NOTIFICATION_COOLDOWN = 60
@@ -254,6 +265,15 @@ TO_REDACT: set[str] = {
     "adp_token",
     "device_private_key",
     "customerId",
+    "personId",
+    "personFirstName",
+    "personsInfo",
+    "person_first_name",
+    "person_id",
+    "candidates",
+    "last_called_person",
+    "last_called_person_id",
+    "voice_speaker_tracker",
 }
 STREAMING_ERROR_MESSAGE = (
     "Sorry, direct music streaming isn't supported. "
