@@ -10,7 +10,7 @@
   "loggers": ["alexapy", "authcaptureproxy"],
   "quality_scale": "bronze",
   "requirements": [
-    "alexapy @ git+https://github.com/theSiegs/alexapy@57044f9183def461da07f24998414a1cbc49a5ff",
+    "alexapy @ https://github.com/theSiegs/alexapy/releases/download/v1.40.2-fork.1/alexapy-1.40.2%2Bfork.1-py3-none-any.whl",
     "wrapt>=1.14.0",
     "dictor>=0.1.12,<0.2"
   ],
