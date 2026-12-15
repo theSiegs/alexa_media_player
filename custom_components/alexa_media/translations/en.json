@@ -186,7 +186,8 @@
           "otp_secret": "52-character Authenticator App Key for Amazon 2SV",
           "public_url": "Public URL shared with external hosted services",
           "queue_delay": "Delay to queue multiple commands together (seconds)",
-          "should_get_network": "Discover Alexa network"
+          "should_get_network": "Discover Alexa network",
+          "voice_speaker": "Report who spoke (Alexa Voice ID)"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
@@ -197,7 +198,8 @@
           "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
           "public_url": "External URL shared with external services. Leave empty to keep it unset.",
           "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
-          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
+          "voice_speaker": "Add the speaker Alexa Voice ID recognised to voice command events and the last called Echo. First names and adult/child types of the account's voice profiles then appear in Home Assistant events, attributes and history. A label for automations, not authentication; reads the voice history again while Amazon has not named the voice yet."
         },
         "description": "* Required entry",
         "title": "Alexa Media Player - Reconfiguration"
