@@ -28,7 +28,9 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 # Features
 
 - Media player controls: play, pause, stop, next/previous, volume, mute,
-  shuffle, repeat, Bluetooth source selection and media metadata.
+  shuffle, repeat, Bluetooth source selection and media metadata. Playback
+  that Amazon's player API does not report, such as Audible books, is read
+  from the account's media sessions, as the Alexa app shows it.
 - Send speech, announcements, mobile push notifications and drop-in
   notifications through `notify.alexa_media`.
 - Run Alexa routines, skills, sounds and text commands from `play_media`.
