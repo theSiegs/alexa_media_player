@@ -9,6 +9,10 @@
   "issue_tracker": "https://github.com/alandtse/alexa_media_player/issues",
   "loggers": ["alexapy", "authcaptureproxy"],
   "quality_scale": "bronze",
-  "requirements": ["alexapy==1.40.2", "wrapt>=1.14.0", "dictor>=0.1.12,<0.2"],
+  "requirements": [
+    "alexapy @ git+https://github.com/theSiegs/alexapy@57044f9183def461da07f24998414a1cbc49a5ff",
+    "wrapt>=1.14.0",
+    "dictor>=0.1.12,<0.2"
+  ],
   "version": "5.25.0"
 }
