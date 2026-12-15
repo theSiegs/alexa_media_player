@@ -83,6 +83,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
+from .media_sessions import MEDIA_SESSION_FALLBACK, AccountMediaSessions
 
 SUPPORT_ALEXA = (
     MediaPlayerEntityFeature.PAUSE
@@ -306,6 +307,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_album_name = None
         self._media_artist = None
         self._media_player_state = None
+        self._app_name = None
         self._media_is_muted = False
         self._media_vol_level = None
         self._previous_volume = None
@@ -341,6 +343,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
         self._prev_state = None
         self._state_call_later_cancel = None
+        self._media_session_poll_cancel = None
 
         self._attr_supported_features = SUPPORT_ALEXA
 
@@ -391,6 +394,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 coordinator.async_remove_listener(self.update)
             except AttributeError:
                 pass  # ignore missing listener
+        if cancel_poll := getattr(self, "_media_session_poll_cancel", None):
+            cancel_poll()
+            self._media_session_poll_cancel = None
 
     async def _handle_event(self, event):
         # pylint: disable=too-many-branches,too-many-statements
@@ -857,6 +863,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_album_name = None
         self._media_artist = None
         self._media_player_state = "IDLE"
+        self._app_name = None
         self._media_is_muted = False
         # volume is also used for announce/tts so state should remain
         # self._media_vol_level = None
@@ -1018,6 +1025,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         session = await self._api_get_state(no_throttle=no_throttle)
                         _LOGGER.debug("Returned data of _api_get_state(): %s", session)
                         api_call = True
+                        player_state = safe_get(session, ["playerInfo", "state"])
+                        if player_state not in ("PLAYING", "PAUSED"):
+                            media_session = await self._get_media_session(session)
+                            if media_session:
+                                session = {"playerInfo": media_session}
+                            elif (
+                                media_session is not None
+                                and player_state is None
+                                and self._session
+                                and self._session.get(MEDIA_SESSION_FALLBACK)
+                            ):
+                                # The session this player showed has ended.
+                                session = {"playerInfo": {"state": "IDLE"}}
                         if safe_get(session, ["playerInfo", "state"]) is None:
                             # _LOGGER.warning(
                             #     "%s: Can't get session state by alexa_api.get_state() of %s. Probably a re-login occurred, so ignore it this time.",
@@ -1135,6 +1155,54 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     )
         if self.hass:
             self.schedule_update_ha_state()
+
+    async def _get_media_session(self, api_session) -> Optional[dict[str, Any]]:
+        """Return this player's session from the account's media session list.
+
+        /api/np/player does not report some sessions, such as Audible books
+        and, on some accounts, Amazon Music. Returns None when the list is
+        unavailable or does not apply, and an empty dict when it has no
+        session for this player.
+        """
+        if (
+            not self.hass
+            or not self._device_serial_number
+            or not self._device_type
+            or self._has_connected_bluetooth_source
+        ):
+            return None
+        account = self._account_record()
+        if account is None:
+            return None
+        media_sessions = account.setdefault("media_sessions", AccountMediaSessions())
+        by_serial = await media_sessions.async_get(
+            self._login, self._device_serial_number, self._device_type
+        )
+        if by_serial is None:
+            return None
+        if (player_info := by_serial.get(self._device_serial_number)) is None:
+            return {}
+        player_info = player_info.copy()
+        # The list has no volume; keep what /api/np/player or the player knows.
+        player_info["volume"] = safe_get(api_session, ["playerInfo", "volume"]) or (
+            self._session.get("volume") if self._session else None
+        )
+        return player_info
+
+    @callback
+    def _schedule_media_session_poll(self) -> None:
+        """Read the media session list again while it reports playback."""
+        if self._media_session_poll_cancel or not self.hass:
+            return
+
+        @callback
+        def _poll(_now) -> None:
+            self._media_session_poll_cancel = None
+            self.async_schedule_update_ha_state(force_refresh=True)
+
+        self._media_session_poll_cancel = async_call_later(
+            self.hass, PLAY_SCAN_INTERVAL, _poll
+        )
 
     @property
     def source(self):
@@ -1266,6 +1334,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_image_url = safe_get(player_info, ["mainArt", "url"])
         self._media_pos = safe_get(player_info, ["progress", "mediaProgress"])
         self._media_duration = safe_get(player_info, ["progress", "mediaLength"])
+        self._app_name = safe_get(player_info, ["provider", "providerName"])
         muted = volume = None
         if not player_info.get("lemurVolume"):
             if player_info.get("volume") is not None:
@@ -1536,6 +1605,13 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     )
         else:
             self._should_poll = False
+            if (
+                self.state == MediaPlayerState.PLAYING
+                and self._session
+                and self._session.get(MEDIA_SESSION_FALLBACK)
+            ):
+                # Push events may not cover sessions /api/np/player misses.
+                self._schedule_media_session_poll()
         self._last_update = util.utcnow()
         self.schedule_update_ha_state()
 
@@ -1630,6 +1706,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     def media_title(self):
         """Return the title of current playing media."""
         return self._media_title
+
+    @property
+    def app_name(self) -> Optional[str]:
+        """Return the name of the service playing, such as Audible."""
+        return self._app_name
 
     @property
     def device_family(self):
