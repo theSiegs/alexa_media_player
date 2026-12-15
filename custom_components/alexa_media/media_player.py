@@ -60,6 +60,7 @@ from . import (
 )
 from .alexa_media import AlexaMedia
 from .const import (
+    CONF_VOICE_SPEAKER,
     DEPENDENT_ALEXA_COMPONENTS,
     MIN_TIME_BETWEEN_FORCED_SCANS,
     MIN_TIME_BETWEEN_SCANS,
@@ -325,6 +326,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._last_called_timestamp = None
         self._last_called_summary = None
         self._last_called_response = None
+        self._last_called_speaker = None
         # Last notify message
         self._last_message = None
         # Do not Disturb state
@@ -460,6 +462,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 return
         except AttributeError:
             pass
+        if "voice_speaker_change" in event:
+            self._handle_voice_speaker_change(event["voice_speaker_change"])
+            return
         already_refreshed = False
         event_serial = None
         info_changed = False
@@ -580,12 +585,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._last_called_timestamp = event["last_called_change"]["timestamp"]
                 self._last_called_summary = event["last_called_change"].get("summary")
                 self._last_called_response = event["last_called_change"].get("response")
+                self._last_called_speaker = event["last_called_change"].get("speaker")
                 if self.hass and self.schedule_update_ha_state:
                     self.schedule_update_ha_state()
                 _LOGGER.debug("[handle event] Updating notify targets")
                 await self._update_notify_targets()
             else:
                 self._last_called = False
+                self._last_called_speaker = None
             if self.hass and self.async_schedule_update_ha_state:
                 force_refresh = not is_http2_enabled(
                     self.hass, self._login.email, getattr(self._login, "url", None)
@@ -952,6 +959,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._last_called_timestamp = last_called["timestamp"]
                 self._last_called_summary = last_called.get("summary")
                 self._last_called_response = last_called.get("response")
+                self._last_called_speaker = last_called.get("speaker")
                 _LOGGER.debug("[refresh] Updating notify targets")
                 await self._update_notify_targets()
             if skip_api and self.hass:
@@ -2299,6 +2307,26 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         ):
             await self.async_update()
 
+    def _handle_voice_speaker_change(self, change) -> None:
+        """Update the speaker of this Echo's current last_called utterance."""
+        if (
+            not isinstance(change, dict)
+            or change.get("serialNumber") != self.device_serial_number
+            or change.get("timestamp") != self._last_called_timestamp
+        ):
+            return
+        self._last_called_speaker = change.get("speaker")
+        if self.hass and self.schedule_update_ha_state:
+            self.schedule_update_ha_state()
+
+    def _voice_speaker_enabled(self) -> bool:
+        """Return whether the account reports who spoke."""
+        if not self.hass:
+            return False
+        account = self._account_record()
+        options = (account.get("options") if account else None) or {}
+        return bool(options.get(CONF_VOICE_SPEAKER))
+
     @property
     def extra_state_attributes(self):
         """Return the state attributes."""
@@ -2318,6 +2346,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             "last_message_type": last_message.get("type"),
             "last_message_timestamp": last_message.get("timestamp"),
         }
+        if self._voice_speaker_enabled():
+            speaker = self._last_called_speaker or {}
+            attr.update(
+                {
+                    "last_called_person": speaker.get("person_first_name"),
+                    "last_called_person_type": speaker.get("person_type"),
+                    "last_called_person_id": speaker.get("person_id"),
+                    "last_called_speaker_status": speaker.get("speaker_status"),
+                }
+            )
         # Home Assistant only reports group_members for players that support
         # join/unjoin, which Alexa groups cannot do, so report it here.
         if group_members := self.group_members:

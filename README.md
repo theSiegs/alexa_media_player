@@ -126,7 +126,20 @@ account.
 - `alexa_media_voice_command`: fired for new voice-history records that pass the
   integration's filters (for example, records from unknown devices are skipped),
   with the command text in `summary` plus `response`, `timestamp`, `serial` and
-  `entity_id`.
+  `entity_id`. With **Report who spoke** on, it also carries the speaker fields
+  below; `speaker_status` is often still `pending` at this point.
+- `alexa_media_voice_speaker` (only with **Report who spoke** on): fired once per
+  voice command when its speaker is final, usually within two minutes, because
+  Amazon names the voice in the history 25-50 seconds after the command. Data:
+  `utterance_id` (a hashed id, the same as in `alexa_media_voice_command`),
+  `entity_id`, `serial`, `timestamp`, `summary`, `speaker_status` (`named`,
+  `ambiguous` or `unknown`), `person_first_name`, `person_type` (Amazon's value,
+  for example `ADULT` or `CHILD`), `person_id` (a hash of Amazon's person id,
+  stable across restarts), `speaker_source` (`record` when the Echo's own record
+  names the voice, `cluster` when only another Echo that heard the same command
+  does), `speaker_disputed` (another Echo's record names someone else),
+  `candidates` (the persons involved when ambiguous or disputed) and
+  `named_after_s`. The person fields are `null` unless `named`.
 - `alexa_media_alarm_dismissal_event`: fired when an alarm is dismissed.
 - `alexa_media_notification_event`: fired when an alarm, timer or reminder is
   due.
@@ -146,6 +159,19 @@ The **Include Alexa shopping and to-do lists** option is enabled by default.
 Disable it in the account's integration options to skip discovery and
 synchronization of shopping, to-do and custom Alexa lists, including list API
 requests. Other Alexa Media Player functionality remains available.
+
+The **Report who spoke (Alexa Voice ID)** option is disabled by default. When
+enabled, voice command events carry the speaker Alexa Voice ID recognised (see
+[Events](#events)) and the last called Echo gets the attributes
+`last_called_person`, `last_called_person_type`, `last_called_person_id` and
+`last_called_speaker_status`. First names and adult/child types of the
+account's voice profiles then appear in Home Assistant events, attributes and
+history, visible to every Home Assistant user. While Amazon has not named the
+voice yet, the voice history is read again up to four times (30, 50, 75 and 110
+seconds after the command), shared with the last called requests. The speaker
+is a label for automations, not authentication: Alexa can be wrong, and a
+command with no recognised voice is reported as `unknown`, never as the account
+owner.
 
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).
