@@ -81,6 +81,7 @@ from .const import (
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
     CONF_SCAN_INTERVAL,
+    CONF_VOICE_SPEAKER,
     DATA_ALEXAMEDIA,
     DEFAULT_DEBUG,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
@@ -88,8 +89,10 @@ from .const import (
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_VOICE_SPEAKER,
     DEPENDENT_ALEXA_COMPONENTS,
     DOMAIN,
+    EVENT_VOICE_SPEAKER,
     HTTP2_ERROR_THRESHOLD,
     ISSUE_URL,
     LAST_CALLED_429_BACKOFF_INITIAL_S,
@@ -135,6 +138,13 @@ from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
+from .voice_speaker import (
+    VoiceSpeakerTracker,
+    attribute_fields,
+    describe_speaker,
+    find_record,
+    resolve_voice_speaker,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -762,6 +772,57 @@ def _take_new_voice_records(
     return new_records
 
 
+def _voice_speaker_tracker(account) -> VoiceSpeakerTracker | None:
+    """Return the account's speaker tracker, or None while the option is off."""
+    options = account.get("options") or {}
+    if not options.get(CONF_VOICE_SPEAKER, DEFAULT_VOICE_SPEAKER):
+        return None
+    tracker = account.get("voice_speaker_tracker")
+    if not isinstance(tracker, VoiceSpeakerTracker):
+        tracker = VoiceSpeakerTracker()
+        account["voice_speaker_tracker"] = tracker
+    return tracker
+
+
+def _fire_voice_speaker_events(
+    hass: HomeAssistant, email: str, account, events: list[dict]
+) -> None:
+    """Fire alexa_media_voice_speaker and update the last_called speaker.
+
+    The speaker of the current last_called utterance is updated in place: its
+    timestamp does not change, so watchers of last_called_timestamp do not see
+    a second utterance.
+    """
+    for event_data in events:
+        _LOGGER.debug(
+            "%s: voice speaker for %s: %s",
+            hide_email(email),
+            hide_serial(event_data["serial"]),
+            describe_speaker(event_data),
+        )
+        hass.bus.async_fire(EVENT_VOICE_SPEAKER, event_data=event_data)
+        last_called = account.get("last_called")
+        if not (
+            isinstance(last_called, dict)
+            and last_called.get("serialNumber") == event_data["serial"]
+            and last_called.get("timestamp") == event_data["timestamp"]
+        ):
+            continue
+        speaker = attribute_fields(event_data)
+        account["last_called"] = {**last_called, "speaker": speaker}
+        async_dispatcher_send(
+            hass,
+            f"{DOMAIN}_{hide_email(email)}"[0:32],
+            {
+                "voice_speaker_change": {
+                    "serialNumber": event_data["serial"],
+                    "timestamp": event_data["timestamp"],
+                    "speaker": speaker,
+                }
+            },
+        )
+
+
 async def async_setup(hass, config):
     """Set up the Alexa domain."""
     # Initialize metrics
@@ -853,6 +914,8 @@ def _store_and_dispatch_last_called(
         _LOGGER.debug("%s: Account removed during update, skipping", hide_email(email))
         return
     payload = dict(last_called) if isinstance(last_called, dict) else {}
+    # Raw Amazon person ids stay out of runtime data; see voice_speaker.py.
+    payload.pop("personsInfo", None)
 
     ts_raw = payload.get("timestamp")
     try:
@@ -1285,6 +1348,9 @@ async def async_setup_entry(hass, config_entry):
         ),
         CONF_INCLUDE_ALEXA_LISTS: config_entry_option(
             config_entry, CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
+        ),
+        CONF_VOICE_SPEAKER: config_entry_option(
+            config_entry, CONF_VOICE_SPEAKER, DEFAULT_VOICE_SPEAKER
         ),
         CONF_DEBUG: config_entry_option(config_entry, CONF_DEBUG, DEFAULT_DEBUG),
     }
@@ -2304,6 +2370,103 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         return True
 
     # ---------------------------------------------------------------------
+    # Who spoke (opt-in): read the history again until Amazon names the voice
+    # ---------------------------------------------------------------------
+    async def _voice_speaker_followup_worker() -> None:
+        """Re-read the history for utterances whose speaker is still pending.
+
+        One read covers every pending utterance. It shares the last_called
+        lock and backoffs; a read that cannot be made skips that check, and an
+        utterance still unnamed after its last check is reported as unknown.
+        """
+        try:
+            while True:
+                account_live = _owned_account()
+                if not account_live:
+                    return
+                speakers = _voice_speaker_tracker(account_live)
+                if speakers is None or not speakers.pending_count:
+                    return
+                due_ms = speakers.next_due_ms() or 0
+                await asyncio.sleep(max(0.0, due_ms / 1000 - time.time()))
+                if _owned_account() is not account_live:
+                    return
+                login_live = account_live.get("login_obj")
+                if not login_live or getattr(login_live, "close_requested", False):
+                    return
+                status = getattr(login_live, "status", None) or {}
+                now_ms = int(time.time() * 1000)
+                oldest_ms = speakers.oldest_pending_ms()
+                events: list[dict] = []
+                if (
+                    oldest_ms is not None
+                    and status.get("login_successful")
+                    and _network_allowed(login_live)
+                    and time.monotonic()
+                    >= float(
+                        account_live.get("last_called_probe_next_allowed", 0.0) or 0.0
+                    )
+                ):
+                    records = None
+                    try:
+                        async with _last_called_history_request(
+                            account_live
+                        ) as allowed:
+                            if allowed:
+                                records = await AlexaAPI.get_customer_history_records(
+                                    login_live,
+                                    start_time=oldest_ms - LAST_CALLED_STALE_FUDGE_MS,
+                                    end_time=now_ms + LAST_CALLED_LOOKBACK_MS,
+                                    max_record_size=max(
+                                        LAST_CALLED_ITEMS, 2 * speakers.pending_count
+                                    ),
+                                )
+                    except AlexapyTooManyRequestsError:
+                        _LOGGER.debug(
+                            "%s: voice speaker read rate-limited", hide_email(email)
+                        )
+                    except AlexapyLoginError:
+                        account_live["last_called_probe_next_allowed"] = (
+                            time.monotonic() + LAST_CALLED_LOGIN_BACKOFF_S
+                        )
+                        _LOGGER.debug(
+                            "%s: voice speaker read login error", hide_email(email)
+                        )
+                    except (AlexapyConnectionError, TypeError) as exc:
+                        account_live["last_called_probe_next_allowed"] = (
+                            time.monotonic() + LAST_CALLED_CONN_BACKOFF_S
+                        )
+                        _LOGGER.debug(
+                            "%s: voice speaker read failed: %s",
+                            hide_email(email),
+                            exc,
+                        )
+                    if _owned_account() is not account_live:
+                        return
+                    if isinstance(records, list):
+                        events += speakers.refresh(
+                            records, getattr(login_live, "customer_id", None), now_ms
+                        )
+                events += speakers.advance(int(time.time() * 1000))
+                _fire_voice_speaker_events(hass, email, account_live, events)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("%s: voice speaker worker crashed", hide_email(email))
+
+    def _start_voice_speaker_followup() -> None:
+        """Start the speaker follow-up worker unless it is running."""
+        account_live = _owned_account()
+        if not account_live:
+            return
+        task = account_live.get("voice_speaker_task")
+        if task is None or task.done():
+            account_live["voice_speaker_task"] = hass.async_create_background_task(
+                _voice_speaker_followup_worker(),
+                name=f"{DOMAIN}_voice_speaker_{hide_email(email)}",
+            )
+
+    # ---------------------------------------------------------------------
     # Near-real-time last_called probing (customer history), single worker
     # Initialize ONCE per account (setup_alexa), not inside http2_handler.
     # ---------------------------------------------------------------------
@@ -2741,6 +2904,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         media_players = (account_live.get("entities") or {}).get(
                             "media_player"
                         ) or {}
+                        speakers = _voice_speaker_tracker(account_live)
+                        speaker_events: list[dict] = []
+                        payload_speaker = None
+                        now_ms = int(time.time() * 1000)
+                        customer_id = getattr(login_live, "customer_id", None)
+                        if speakers is not None:
+                            # This read may also name earlier utterances.
+                            speaker_events += speakers.refresh(
+                                records, customer_id, now_ms
+                            )
                         for voice_record in _take_new_voice_records(
                             account_live,
                             records,
@@ -2749,15 +2922,55 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             existing_serials_local,
                         ):
                             player = media_players.get(voice_record["serial"])
+                            event_data = {
+                                **voice_record,
+                                "entity_id": getattr(player, "entity_id", None),
+                            }
+                            if speakers is not None:
+                                fields, finished = speakers.track(
+                                    voice_record,
+                                    event_data["entity_id"],
+                                    records,
+                                    customer_id,
+                                    now_ms,
+                                )
+                                event_data.update(fields)
+                                speaker_events += finished
+                                if voice_record["serial"] == payload[
+                                    "serialNumber"
+                                ] and voice_record["timestamp"] == int(
+                                    payload["timestamp"]
+                                ):
+                                    payload_speaker = attribute_fields(fields)
                             hass.bus.async_fire(
                                 "alexa_media_voice_command",
-                                event_data={
-                                    **voice_record,
-                                    "entity_id": getattr(player, "entity_id", None),
-                                },
+                                event_data=event_data,
                             )
+                        if speakers is not None:
+                            payload = {
+                                **payload,
+                                "speaker": payload_speaker
+                                or attribute_fields(
+                                    resolve_voice_speaker(
+                                        find_record(
+                                            records,
+                                            payload["serialNumber"],
+                                            int(payload["timestamp"]),
+                                        ),
+                                        records,
+                                        customer_id,
+                                        now_ms,
+                                    )
+                                ),
+                            }
 
                         await update_last_called(login_live, payload)
+                        if speakers is not None:
+                            _fire_voice_speaker_events(
+                                hass, email, account_live, speaker_events
+                            )
+                            if speakers.pending_count:
+                                _start_voice_speaker_followup()
                         account_live["last_called_last_pushed_activity"][
                             payload["serialNumber"]
                         ] = payload["timestamp"]
@@ -2907,7 +3120,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return
 
         _LOGGER.debug(
-            "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
+            "%s: Updated last_called: %s",
+            hide_email(email),
+            hide_serial(
+                {
+                    key: value
+                    for key, value in last_called.items()
+                    if key not in ("personsInfo", "speaker")
+                }
+            ),
         )
         _store_and_dispatch_last_called(hass, email, last_called, force, account_data)
         await _refresh_dnd_for_last_called(login_obj, last_called)
@@ -3897,6 +4118,7 @@ async def async_unload_entry(hass, entry) -> bool:
         "notifications_init_task",
         "last_called_init_task",
         "service_update_last_called_task",
+        "voice_speaker_task",
     ):
         task = account.get(task_key)
         if task and not task.done():
