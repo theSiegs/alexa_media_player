@@ -29,7 +29,12 @@ MEDIA_SESSION_FALLBACK = "_media_session_fallback"
 # poll or a push event; they share one read of the list.
 MEDIA_SESSIONS_MAX_AGE = 5
 # After a failed read, keep the old behaviour for a while before trying again.
+# The wait doubles with each failure in a row, up to an hour.
 MEDIA_SESSIONS_RETRY_DELAY = 300
+MEDIA_SESSIONS_MAX_RETRY_DELAY = 3600
+# Amazon keeps a paused session in the list for about an hour and sends no
+# push event when it drops it; a paused player reads the list this often.
+MEDIA_SESSION_PAUSED_SCAN_INTERVAL = 300
 
 _ACTIVE_STATES = ("PLAYING", "PAUSED")
 
@@ -62,8 +67,8 @@ def session_player_info(session: dict[str, Any]) -> dict[str, Any] | None:
         "mediaId": now_playing.get("mediaId"),
         "infoText": info_text if isinstance(info_text, dict) else {},
         "mainArt": {
-            "url": main_art.get("fullUrl")
-            or main_art.get("largeUrl")
+            "url": main_art.get("largeUrl")
+            or main_art.get("fullUrl")
             or main_art.get("mediumUrl")
             or main_art.get("url")
         },
@@ -116,6 +121,7 @@ class AccountMediaSessions:
         self._lock = asyncio.Lock()
         self._read_at: float | None = None
         self._retry_at = 0.0
+        self._retry_delay = MEDIA_SESSIONS_RETRY_DELAY
         self._by_serial: dict[str, dict[str, Any]] = {}
 
     async def async_get(
@@ -155,12 +161,16 @@ class AccountMediaSessions:
                 _LOGGER.debug(
                     "%s: No media session list; retrying in %s seconds",
                     hide_email(login.email),
-                    MEDIA_SESSIONS_RETRY_DELAY,
+                    self._retry_delay,
                 )
                 self._read_at = None
-                self._retry_at = time.monotonic() + MEDIA_SESSIONS_RETRY_DELAY
+                self._retry_at = time.monotonic() + self._retry_delay
+                self._retry_delay = min(
+                    self._retry_delay * 2, MEDIA_SESSIONS_MAX_RETRY_DELAY
+                )
                 return None
             self._by_serial = sessions_by_serial(sessions)
             self._read_at = time.monotonic()
             self._retry_at = 0.0
+            self._retry_delay = MEDIA_SESSIONS_RETRY_DELAY
             return self._by_serial

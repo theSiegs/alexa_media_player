@@ -22,7 +22,9 @@ from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.media_player import AlexaClient
 from custom_components.alexa_media.media_sessions import (
     MEDIA_SESSION_FALLBACK,
+    MEDIA_SESSION_PAUSED_SCAN_INTERVAL,
     MEDIA_SESSIONS_MAX_AGE,
+    MEDIA_SESSIONS_MAX_RETRY_DELAY,
     MEDIA_SESSIONS_RETRY_DELAY,
     AccountMediaSessions,
     session_player_info,
@@ -130,7 +132,7 @@ def _assert_book(client):
     assert client.media_title == "Chapter 3"
     assert client.media_artist == "By A. Writer"
     assert client.media_album_name == "A Long Book"
-    assert client.media_image_url == "https://example.com/cover-full.jpg"
+    assert client.media_image_url == "https://example.com/cover-large.jpg"
     assert client.media_position == 61
     assert client.media_duration == 3600
     assert client.app_name == "Audible"
@@ -140,7 +142,7 @@ def _assert_book(client):
 
 
 def test_session_becomes_player_info():
-    """Milliseconds become seconds and the largest art is used."""
+    """Milliseconds become seconds and the large art is used."""
     assert session_player_info(_session(ECHO)) == {
         "state": "PLAYING",
         "mediaId": "book:1",
@@ -149,7 +151,7 @@ def test_session_becomes_player_info():
             "subText1": "By A. Writer",
             "subText2": "A Long Book",
         },
-        "mainArt": {"url": "https://example.com/cover-full.jpg"},
+        "mainArt": {"url": "https://example.com/cover-large.jpg"},
         "progress": {"mediaProgress": 61, "mediaLength": 3600},
         "provider": {"providerName": "Audible"},
         MEDIA_SESSION_FALLBACK: True,
@@ -170,6 +172,22 @@ def test_session_without_length_has_no_position(progress):
     """A live stream has no length; its position is not reported."""
     info = session_player_info(_session(ECHO, progress=progress))
     assert info["progress"] == {"mediaProgress": None, "mediaLength": None}
+
+
+@pytest.mark.parametrize(
+    ("main_art", "url"),
+    [
+        ({"fullUrl": "full", "mediumUrl": "medium", "url": "url"}, "full"),
+        ({"mediumUrl": "medium", "url": "url"}, "medium"),
+        ({"url": "url"}, "url"),
+        ({}, None),
+        ("junk", None),
+    ],
+)
+def test_art_falls_back_to_other_sizes(main_art, url):
+    """Without a large image the full, medium or plain one is used."""
+    info = session_player_info(_session(ECHO, mainArt=main_art))
+    assert info["mainArt"] == {"url": url}
 
 
 def test_session_keeps_transport():
@@ -223,13 +241,24 @@ def test_endpoints_without_serials_are_skipped():
 @pytest.mark.asyncio
 async def test_players_refreshing_together_share_one_read(get_media_sessions):
     """Concurrent callers wait for one request instead of sending their own."""
-    get_media_sessions.return_value = [_session(ECHO)]
+    release = asyncio.Event()
+
+    async def slow_read(*_args):
+        await release.wait()
+        return [_session(ECHO)]
+
+    get_media_sessions.side_effect = slow_read
     sessions = AccountMediaSessions()
     login = MagicMock(email=EMAIL)
 
-    results = await asyncio.gather(
+    reads = asyncio.gather(
         *(sessions.async_get(login, serial, "ECHO_TYPE") for serial in "ABC")
     )
+    # Let every caller start while the first request is still open.
+    for _ in range(5):
+        await asyncio.sleep(0)
+    release.set()
+    results = await reads
 
     get_media_sessions.assert_awaited_once_with(login, "A", "ECHO_TYPE")
     assert all(result[ECHO]["state"] == "PLAYING" for result in results)
@@ -278,6 +307,38 @@ async def test_failed_read_backs_off_then_recovers(get_media_sessions, failure):
         module.time, "monotonic", return_value=1000.0 + MEDIA_SESSIONS_RETRY_DELAY
     ):
         assert ECHO in await sessions.async_get(login, ECHO, "ECHO_TYPE")
+
+
+@pytest.mark.asyncio
+async def test_failures_in_a_row_wait_longer(get_media_sessions):
+    """Each failure in a row doubles the wait, up to an hour; success resets it."""
+    assert (MEDIA_SESSIONS_RETRY_DELAY, MEDIA_SESSIONS_MAX_RETRY_DELAY) == (300, 3600)
+    sessions = AccountMediaSessions()
+    login = MagicMock(email=EMAIL)
+    get_media_sessions.return_value = None
+    now = 1000.0
+    for delay in (300, 600, 1200, 2400, 3600, 3600):
+        with patch.object(module.time, "monotonic", return_value=now):
+            assert await sessions.async_get(login, ECHO, "T") is None
+        reads = get_media_sessions.await_count
+        with patch.object(module.time, "monotonic", return_value=now + delay - 1):
+            assert await sessions.async_get(login, ECHO, "T") is None
+        assert get_media_sessions.await_count == reads
+        now += delay
+
+    get_media_sessions.return_value = []
+    with patch.object(module.time, "monotonic", return_value=now):
+        assert await sessions.async_get(login, ECHO, "T") == {}
+    get_media_sessions.return_value = None
+    now += MEDIA_SESSIONS_MAX_AGE
+    with patch.object(module.time, "monotonic", return_value=now):
+        assert await sessions.async_get(login, ECHO, "T") is None
+    reads = get_media_sessions.await_count
+    with patch.object(
+        module.time, "monotonic", return_value=now + MEDIA_SESSIONS_RETRY_DELAY
+    ):
+        await sessions.async_get(login, ECHO, "T")
+    assert get_media_sessions.await_count == reads + 1
 
 
 @pytest.mark.asyncio
@@ -415,6 +476,65 @@ async def test_ended_book_returns_to_idle(hass, echo, get_media_sessions):
 
 
 @pytest.mark.asyncio
+async def test_np_player_idle_ends_a_book(hass, echo, get_media_sessions):
+    """When np/player answers idle itself, its own answer is used."""
+    get_media_sessions.return_value = [_session(ECHO)]
+    await echo.refresh(no_throttle=True)
+    _assert_book(echo)
+
+    echo._api_get_state.return_value = _music("IDLE")
+    get_media_sessions.return_value = []
+    with patch.object(
+        module.time,
+        "monotonic",
+        return_value=module.time.monotonic() + MEDIA_SESSIONS_MAX_AGE,
+    ):
+        await echo.refresh(no_throttle=True)
+
+    assert echo.state == MediaPlayerState.IDLE
+    assert echo.session["volume"] == {"muted": False, "volume": 20}
+    assert MEDIA_SESSION_FALLBACK not in echo.session
+
+
+@pytest.mark.asyncio
+async def test_np_player_session_survives_an_empty_list(hass, get_media_sessions):
+    """An empty list ends only a session that came from the list."""
+    client = _make_client(hass, ECHO, api_state=_music("PLAYING"))
+    await client.refresh(no_throttle=True)
+    get_media_sessions.assert_not_awaited()
+
+    client._api_get_state.return_value = NO_PLAYER
+    get_media_sessions.return_value = []
+    await client.refresh(no_throttle=True)
+
+    get_media_sessions.assert_awaited_once()
+    assert client.state == MediaPlayerState.PLAYING
+    assert client.media_title == "Song"
+
+
+@pytest.mark.asyncio
+async def test_players_get_their_own_copy(hass, get_media_sessions):
+    """Changing one player's session leaves other players and the cache alone."""
+    first = _make_client(hass, ECHO)
+    second = _make_client(hass, OTHER)
+    get_media_sessions.return_value = [_session(ECHO, OTHER)]
+    await asyncio.gather(
+        first.refresh(no_throttle=True), second.refresh(no_throttle=True)
+    )
+
+    # As the Bluetooth handler does
+    first.session["infoText"]["title"] = "Bluetooth"
+    first.session["progress"]["mediaLength"] = None
+    first.session["mainArt"]["iconId"] = "bluetooth-art"
+
+    cached = get_account(hass, EMAIL)["media_sessions"]._by_serial
+    for info in (second.session, cached[ECHO], cached[OTHER]):
+        assert info["infoText"]["title"] == "Chapter 3"
+        assert info["progress"]["mediaLength"] == 3600
+        assert "iconId" not in info["mainArt"]
+
+
+@pytest.mark.asyncio
 async def test_failed_read_keeps_the_book(hass, echo, get_media_sessions):
     """A failed read does not overwrite the last good state."""
     get_media_sessions.return_value = [_session(ECHO)]
@@ -508,30 +628,23 @@ async def test_group_playing_a_book_reaches_its_members(hass, get_media_sessions
 
 
 @pytest.mark.asyncio
-async def test_unavailable_echo_does_not_read_the_list(hass, echo, get_media_sessions):
-    """An offline Echo is not refreshed, as before."""
-    echo._available = False
+@pytest.mark.parametrize(
+    "setup",
+    [
+        # An offline Echo is not refreshed, as before.
+        lambda echo: setattr(echo, "_available", False),
+        # The request needs the device type; without it nothing is sent.
+        lambda echo: setattr(echo, "_device_type", None),
+        # A player whose account is gone keeps its old behaviour.
+        lambda echo: setattr(echo, "_account_record", lambda: None),
+    ],
+    ids=["unavailable", "no_device_type", "removed_account"],
+)
+async def test_list_is_not_read(hass, echo, get_media_sessions, setup):
+    """Players the list cannot serve do not read it."""
+    setup(echo)
 
     await echo.refresh(no_throttle=True)
-
-    get_media_sessions.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_echo_without_type_does_not_read_the_list(hass, echo, get_media_sessions):
-    """The request needs the device type; without it nothing is sent."""
-    echo._device_type = None
-
-    await echo.refresh(no_throttle=True)
-
-    get_media_sessions.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_removed_account_does_not_read_the_list(hass, echo, get_media_sessions):
-    """A player whose account is gone keeps its old behaviour."""
-    with patch.object(echo, "_account_record", return_value=None):
-        await echo.refresh(no_throttle=True)
 
     get_media_sessions.assert_not_awaited()
     assert echo.session is None
@@ -591,15 +704,63 @@ async def test_playing_book_is_polled_with_push(hass, echo):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("push", [True, False])
+async def test_paused_book_is_polled_slowly(hass, echo, push):
+    """Amazon drops a paused session without a push event; it is read again."""
+    _update_client(hass, echo)
+    echo._session = {"state": "PAUSED", MEDIA_SESSION_FALLBACK: True}
+    echo._media_player_state = "PAUSED"
+    with (
+        patch(
+            "custom_components.alexa_media.media_player.is_http2_enabled",
+            return_value=push,
+        ),
+        patch(
+            "custom_components.alexa_media.media_player.async_call_later"
+        ) as call_later,
+    ):
+        await echo.async_update()
+
+    assert call_later.call_args.args[1] == MEDIA_SESSION_PAUSED_SCAN_INTERVAL
+    assert echo._media_session_poll_cancel is call_later.return_value
+
+
+@pytest.mark.asyncio
+async def test_playing_replaces_a_slow_poll(hass, echo):
+    """A book that resumes is read every 20 seconds again, not in 5 minutes."""
+    _update_client(hass, echo)
+    slow = MagicMock()
+    echo._media_session_poll_cancel = slow
+    echo._media_session_poll_delay = MEDIA_SESSION_PAUSED_SCAN_INTERVAL
+    echo._session = {"state": "PLAYING", MEDIA_SESSION_FALLBACK: True}
+    echo._media_player_state = "PLAYING"
+    with (
+        patch(
+            "custom_components.alexa_media.media_player.is_http2_enabled",
+            return_value=True,
+        ),
+        patch(
+            "custom_components.alexa_media.media_player.async_call_later"
+        ) as call_later,
+    ):
+        await echo.async_update()
+
+    slow.assert_called_once()
+    assert call_later.call_args.args[1] == PLAY_SCAN_INTERVAL
+    assert echo._media_session_poll_delay == PLAY_SCAN_INTERVAL
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("session", "state"),
     [
-        ({"state": "PAUSED", MEDIA_SESSION_FALLBACK: True}, "PAUSED"),
+        ({"state": "PAUSED"}, "PAUSED"),
         ({"state": "PLAYING"}, "PLAYING"),
+        ({"state": "IDLE", MEDIA_SESSION_FALLBACK: True}, "IDLE"),
     ],
 )
 async def test_other_sessions_are_not_polled_with_push(hass, echo, session, state):
-    """Paused books and sessions from np/player keep push-only updates."""
+    """Sessions from np/player keep push-only updates."""
     _update_client(hass, echo)
     echo._session = session
     echo._media_player_state = state
