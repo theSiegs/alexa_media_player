@@ -117,6 +117,8 @@ from .const import (
     NOTIFY_REFRESH_MAX_RETRIES,
     SCAN_INTERVAL,
     STARTUP_MESSAGE,
+    VOICE_SPEAKER_CLUSTER_MS,
+    VOICE_SPEAKER_READ_PAGES,
 )
 from .coordinator import AlexaMediaCoordinator
 from .display import _DISPLAY_PENDING, _DISPLAY_RELOAD_BUDGET, _DISPLAY_RELOGIN_REPORTED
@@ -139,10 +141,12 @@ from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
 from .voice_speaker import (
+    FINAL_STATUSES,
     VoiceSpeakerTracker,
     attribute_fields,
     describe_speaker,
     find_record,
+    record_ts,
     resolve_voice_speaker,
 )
 
@@ -892,6 +896,33 @@ async def async_setup(hass, config):
     return True
 
 
+def _without_speaker(last_called):
+    """Return last_called without its speaker, for change detection."""
+    if not isinstance(last_called, dict) or "speaker" not in last_called:
+        return last_called
+    return {key: value for key, value in last_called.items() if key != "speaker"}
+
+
+def _keep_last_called_speaker(prev, payload: dict) -> None:
+    """Carry the speaker over when the same utterance is stored again.
+
+    Reads such as get_last_device_serial do not resolve the speaker, and a
+    final speaker is never turned back into a pending one.
+    """
+    if not (
+        isinstance(prev, dict)
+        and "speaker" in prev
+        and prev.get("serialNumber") == payload.get("serialNumber")
+        and prev.get("timestamp") == payload.get("timestamp")
+    ):
+        return
+    kept = prev["speaker"]
+    if "speaker" not in payload or (
+        isinstance(kept, dict) and kept.get("speaker_status") in FINAL_STATUSES
+    ):
+        payload["speaker"] = kept
+
+
 def _store_and_dispatch_last_called(
     hass: HomeAssistant,
     email: str,
@@ -914,7 +945,8 @@ def _store_and_dispatch_last_called(
         _LOGGER.debug("%s: Account removed during update, skipping", hide_email(email))
         return
     payload = dict(last_called) if isinstance(last_called, dict) else {}
-    # Raw Amazon person ids stay out of runtime data; see voice_speaker.py.
+    # Guards against an AlexaPy that adds the raw persons to this payload:
+    # Amazon person ids stay out of runtime data (see voice_speaker.py).
     payload.pop("personsInfo", None)
 
     ts_raw = payload.get("timestamp")
@@ -929,7 +961,10 @@ def _store_and_dispatch_last_called(
         payload["timestamp"] = ts
 
     prev = stored_data.get("last_called")
-    changed = prev != payload
+    _keep_last_called_speaker(prev, payload)
+    # Speaker updates reach entities through voice_speaker_change, so a new
+    # speaker alone is no new last_called.
+    changed = _without_speaker(prev) != _without_speaker(payload)
 
     # An explicit read must leave queued voice activity eligible for the probe.
     if ts > 0 and advance_watermark:
@@ -2372,6 +2407,55 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # ---------------------------------------------------------------------
     # Who spoke (opt-in): read the history again until Amazon names the voice
     # ---------------------------------------------------------------------
+    async def _read_pending_voice_records(account_live, login_live, speakers):
+        """Read the history pages that hold the waiting utterances.
+
+        The window ends just after the newest waiting utterance, so newer
+        activity cannot push them off the page; a full page that still misses
+        one is followed by older pages, up to VOICE_SPEAKER_READ_PAGES.
+        """
+        wanted = speakers.pending_keys()
+        start_time = speakers.oldest_pending_ms() - LAST_CALLED_STALE_FUDGE_MS
+        end_time = speakers.newest_pending_ms() + VOICE_SPEAKER_CLUSTER_MS + 1000
+        page_size = max(LAST_CALLED_ITEMS, 2 * len(wanted))
+        records: list = []
+        seen: set = set()
+        for _page in range(VOICE_SPEAKER_READ_PAGES):
+            page = await AlexaAPI.get_customer_history_records(
+                login_live,
+                start_time=start_time,
+                end_time=end_time,
+                max_record_size=page_size,
+            )
+            if not isinstance(page, list):
+                break
+            for record in page:
+                if not isinstance(record, dict):
+                    continue
+                key = (
+                    record.get("customerId"),
+                    record.get("deviceSerialNumber"),
+                    record_ts(record),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    records.append(record)
+            found = {
+                (record.get("deviceSerialNumber"), record_ts(record))
+                for record in records
+            }
+            oldest = min((record_ts(r) for r in page if record_ts(r)), default=0)
+            if (
+                wanted <= found
+                or len(page) < page_size
+                or not oldest
+                or oldest >= end_time
+            ):
+                break
+            # The page is full: the next one ends at its oldest record.
+            end_time = oldest
+        return records
+
     async def _voice_speaker_followup_worker() -> None:
         """Re-read the history for utterances whose speaker is still pending.
 
@@ -2388,18 +2472,29 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if speakers is None or not speakers.pending_count:
                     return
                 due_ms = speakers.next_due_ms() or 0
-                await asyncio.sleep(max(0.0, due_ms / 1000 - time.time()))
-                if _owned_account() is not account_live:
+                wake = account_live.setdefault("voice_speaker_wake", asyncio.Event())
+                wake.clear()
+                try:
+                    async with asyncio.timeout(max(0.0, due_ms / 1000 - time.time())):
+                        await wake.wait()
+                except TimeoutError:
+                    pass
+                if (
+                    _owned_account() is not account_live
+                    or _voice_speaker_tracker(account_live) is not speakers
+                ):
                     return
+                if wake.is_set():
+                    # An utterance with an earlier check was added.
+                    continue
                 login_live = account_live.get("login_obj")
                 if not login_live or getattr(login_live, "close_requested", False):
                     return
                 status = getattr(login_live, "status", None) or {}
                 now_ms = int(time.time() * 1000)
-                oldest_ms = speakers.oldest_pending_ms()
                 events: list[dict] = []
                 if (
-                    oldest_ms is not None
+                    speakers.pending_count
                     and status.get("login_successful")
                     and _network_allowed(login_live)
                     and time.monotonic()
@@ -2413,13 +2508,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             account_live
                         ) as allowed:
                             if allowed:
-                                records = await AlexaAPI.get_customer_history_records(
-                                    login_live,
-                                    start_time=oldest_ms - LAST_CALLED_STALE_FUDGE_MS,
-                                    end_time=now_ms + LAST_CALLED_LOOKBACK_MS,
-                                    max_record_size=max(
-                                        LAST_CALLED_ITEMS, 2 * speakers.pending_count
-                                    ),
+                                records = await _read_pending_voice_records(
+                                    account_live, login_live, speakers
+                                )
+                                account_live["last_called_probe_backoff_s"] = 0.0
+                                account_live["last_called_probe_next_allowed"] = (
+                                    time.monotonic()
+                                    + LAST_CALLED_SUCCESS_PACE_S
+                                    + random.uniform(  # nosec B311  # noqa: S311
+                                        0.0, 0.25
+                                    )
                                 )
                     except AlexapyTooManyRequestsError:
                         _LOGGER.debug(
@@ -2465,6 +2563,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 _voice_speaker_followup_worker(),
                 name=f"{DOMAIN}_voice_speaker_{hide_email(email)}",
             )
+        else:
+            # Let a sleeping worker pick up an earlier check.
+            account_live.setdefault("voice_speaker_wake", asyncio.Event()).set()
 
     # ---------------------------------------------------------------------
     # Near-real-time last_called probing (customer history), single worker
@@ -2951,7 +3052,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 **payload,
                                 "speaker": payload_speaker
                                 or attribute_fields(
-                                    resolve_voice_speaker(
+                                    speakers.final_speaker(
+                                        payload["serialNumber"],
+                                        int(payload["timestamp"]),
+                                    )
+                                    or resolve_voice_speaker(
                                         find_record(
                                             records,
                                             payload["serialNumber"],
@@ -3122,6 +3227,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         _LOGGER.debug(
             "%s: Updated last_called: %s",
             hide_email(email),
+            # The speaker, and raw persons from an AlexaPy that adds them to
+            # this payload, stay out of the log.
             hide_serial(
                 {
                     key: value

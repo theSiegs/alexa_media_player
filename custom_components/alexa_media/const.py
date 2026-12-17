@@ -158,6 +158,8 @@ LAST_CALLED_COALESCE_WINDOW_MS = 2000
 EVENT_VOICE_SPEAKER = "alexa_media_voice_speaker"
 VOICE_SPEAKER_CLUSTER_MS = 2000  # records of one utterance on several Echos
 VOICE_SPEAKER_FOLLOWUP_S = (30, 50, 75, 110)
+VOICE_SPEAKER_COALESCE_MS = 10_000  # checks due this close share one read
+VOICE_SPEAKER_READ_PAGES = 3  # history pages one follow-up check may read
 VOICE_SPEAKER_PENDING_MAX_MS = 120_000  # older unnamed utterances are unknown
 VOICE_SPEAKER_MAX_PENDING = 20
 
