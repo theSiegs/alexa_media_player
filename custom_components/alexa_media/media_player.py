@@ -8,6 +8,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+import copy
 import logging
 import os
 import re
@@ -84,7 +85,11 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
-from .media_sessions import MEDIA_SESSION_FALLBACK, AccountMediaSessions
+from .media_sessions import (
+    MEDIA_SESSION_FALLBACK,
+    MEDIA_SESSION_PAUSED_SCAN_INTERVAL,
+    AccountMediaSessions,
+)
 
 SUPPORT_ALEXA = (
     MediaPlayerEntityFeature.PAUSE
@@ -346,6 +351,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._prev_state = None
         self._state_call_later_cancel = None
         self._media_session_poll_cancel = None
+        self._media_session_poll_delay = None
 
         self._attr_supported_features = SUPPORT_ALEXA
 
@@ -396,6 +402,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 coordinator.async_remove_listener(self.update)
             except AttributeError:
                 pass  # ignore missing listener
+        # An entity built without __init__ (as some tests do) has no handle.
         if cancel_poll := getattr(self, "_media_session_poll_cancel", None):
             cancel_poll()
             self._media_session_poll_cancel = None
@@ -1182,7 +1189,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         account = self._account_record()
         if account is None:
             return None
-        media_sessions = account.setdefault("media_sessions", AccountMediaSessions())
+        if (media_sessions := account.get("media_sessions")) is None:
+            media_sessions = account["media_sessions"] = AccountMediaSessions()
         by_serial = await media_sessions.async_get(
             self._login, self._device_serial_number, self._device_type
         )
@@ -1190,7 +1198,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             return None
         if (player_info := by_serial.get(self._device_serial_number)) is None:
             return {}
-        player_info = player_info.copy()
+        # The cached playerInfo is shared by every player of the session, and
+        # handlers such as the Bluetooth one change nested dicts in place.
+        player_info = copy.deepcopy(player_info)
         # The list has no volume; keep what /api/np/player or the player knows.
         player_info["volume"] = safe_get(api_session, ["playerInfo", "volume"]) or (
             self._session.get("volume") if self._session else None
@@ -1198,19 +1208,26 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         return player_info
 
     @callback
-    def _schedule_media_session_poll(self) -> None:
-        """Read the media session list again while it reports playback."""
-        if self._media_session_poll_cancel or not self.hass:
+    def _schedule_media_session_poll(self, delay: int) -> None:
+        """Read the media session list again in delay seconds.
+
+        A pending read that comes sooner is kept; a later one is replaced.
+        """
+        if not self.hass:
             return
+        if self._media_session_poll_cancel:
+            if self._media_session_poll_delay <= delay:
+                return
+            self._media_session_poll_cancel()
 
         @callback
         def _poll(_now) -> None:
             self._media_session_poll_cancel = None
+            self._media_session_poll_delay = None
             self.async_schedule_update_ha_state(force_refresh=True)
 
-        self._media_session_poll_cancel = async_call_later(
-            self.hass, PLAY_SCAN_INTERVAL, _poll
-        )
+        self._media_session_poll_delay = delay
+        self._media_session_poll_cancel = async_call_later(self.hass, delay, _poll)
 
     @property
     def source(self):
@@ -1619,7 +1636,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 and self._session.get(MEDIA_SESSION_FALLBACK)
             ):
                 # Push events may not cover sessions /api/np/player misses.
-                self._schedule_media_session_poll()
+                self._schedule_media_session_poll(PLAY_SCAN_INTERVAL)
+        if (
+            self.state == MediaPlayerState.PAUSED
+            and self._session
+            and self._session.get(MEDIA_SESSION_FALLBACK)
+        ):
+            # Amazon drops a paused session from the list after a while, with
+            # no push event; read it again now and then so the player goes idle.
+            self._schedule_media_session_poll(MEDIA_SESSION_PAUSED_SCAN_INTERVAL)
         self._last_update = util.utcnow()
         self.schedule_update_ha_state()
 
