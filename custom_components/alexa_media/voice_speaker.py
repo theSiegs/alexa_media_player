@@ -18,10 +18,9 @@ from dataclasses import dataclass
 import hashlib
 from typing import Any
 
-from alexapy import AlexaAPI
-
 from .const import (
     VOICE_SPEAKER_CLUSTER_MS,
+    VOICE_SPEAKER_COALESCE_MS,
     VOICE_SPEAKER_FOLLOWUP_S,
     VOICE_SPEAKER_MAX_PENDING,
     VOICE_SPEAKER_PENDING_MAX_MS,
@@ -31,6 +30,7 @@ NAMED = "named"
 AMBIGUOUS = "ambiguous"
 UNKNOWN = "unknown"
 PENDING = "pending"
+FINAL_STATUSES = (NAMED, AMBIGUOUS, UNKNOWN)
 
 SOURCE_RECORD = "record"
 SOURCE_CLUSTER = "cluster"
@@ -71,21 +71,23 @@ def record_ts(record: Any) -> int:
         return 0
 
 
-def utterance_id(record: Any) -> str | None:
-    """Return the dedupe key exposed for a voice record.
+def utterance_key(serial: str, timestamp: int) -> str:
+    """Return the id exposed for the utterance of a device at a timestamp.
 
-    It is a hash of the record key, which itself holds the customer id and the
-    device serial and is therefore not exposed.
+    A hash of the device serial and timestamp, so it is the same for every
+    read and every copy of the record, and does not expose the serial.
     """
+    return _short_hash(f"{serial}#{int(timestamp)}")
+
+
+def utterance_id(record: Any) -> str | None:
+    """Return the id exposed for a voice record's utterance, or None."""
     if not isinstance(record, dict):
         return None
-    key = record.get("recordKey")
-    if not isinstance(key, str) or not key:
-        serial, ts = record.get("deviceSerialNumber"), record_ts(record)
-        if not serial or not ts:
-            return None
-        key = f"{serial}#{ts}"
-    return _short_hash(key)
+    serial, ts = record.get("deviceSerialNumber"), record_ts(record)
+    if not isinstance(serial, str) or not serial or not ts:
+        return None
+    return utterance_key(serial, ts)
 
 
 def _clean_person(info: Any) -> dict[str, str | None] | None:
@@ -128,52 +130,30 @@ def _merge_persons(sources: Iterable[Any]) -> list[dict[str, str | None]]:
     return persons
 
 
-def _persons_from_details(record: dict[str, Any]) -> list[dict[str, str | None]]:
-    """Read persons as AlexaPy versions without history_record_persons keep them.
-
-    The record-level list first, then transcript items, the other items and
-    the profile item, as AlexaPy orders them.
-    """
-    details = record.get("conversionDetails")
-    items = (
-        [
-            item
-            for group in details.values()
-            if isinstance(group, list)
-            for item in group
-            if isinstance(item, dict)
-        ]
-        if isinstance(details, dict)
-        else []
-    )
-
-    def rank(item: dict[str, Any]) -> int:
-        kind = item.get("recordItemType")
-        if kind == "CUSTOMER_TRANSCRIPT":
-            return 0
-        return 2 if kind == "PROFILE" else 1
-
-    return _merge_persons(
-        [
-            record.get("personsInfo"),
-            *(item.get("personsInfo") for item in sorted(items, key=rank)),
-        ]
-    )
-
-
 def record_persons(record: Any) -> list[dict[str, str | None]]:
-    """Return the distinct persons Amazon attached to a normalized record."""
+    """Return the distinct persons Amazon attached to a normalized record.
+
+    Only the utterance's own items count: the customer transcript first, then
+    the other items (an Echo that lost arbitration names the voice on its
+    ASR item). The ``PROFILE`` item is left out: in the voice history seen so
+    far it only repeated those items, and a profile is not proof of who
+    spoke. A record without items (another normalization) uses its own
+    ``personsInfo`` list.
+    """
     if not isinstance(record, dict):
         return []
-    helper = getattr(AlexaAPI, "history_record_persons", None)
-    if callable(helper):
-        try:
-            persons = helper(record)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            persons = None
-        if isinstance(persons, list):
-            return _merge_persons([persons])
-    return _persons_from_details(record)
+    details = record.get("conversionDetails")
+    if not isinstance(details, dict):
+        return _merge_persons([record.get("personsInfo")])
+    items = [
+        item
+        for group in details.values()
+        if isinstance(group, list)
+        for item in group
+        if isinstance(item, dict) and item.get("recordItemType") != "PROFILE"
+    ]
+    items.sort(key=lambda item: item.get("recordItemType") != "CUSTOMER_TRANSCRIPT")
+    return _merge_persons(item.get("personsInfo") for item in items)
 
 
 def _public_person(person: dict[str, Any]) -> dict[str, str | None]:
@@ -374,7 +354,8 @@ class VoiceSpeakerTracker:
         """Initialize an empty tracker."""
         self._max_pending = max_pending
         self._pending: OrderedDict[str, _Utterance] = OrderedDict()
-        self._finished: OrderedDict[str, None] = OrderedDict()
+        # Final speaker of finished utterances, by utterance id.
+        self._finished: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     @property
     def pending_count(self) -> int:
@@ -385,15 +366,32 @@ class VoiceSpeakerTracker:
         """Return the timestamp of the oldest waiting utterance."""
         return min((u.timestamp for u in self._pending.values()), default=None)
 
+    def newest_pending_ms(self) -> int | None:
+        """Return the timestamp of the newest waiting utterance."""
+        return max((u.timestamp for u in self._pending.values()), default=None)
+
+    def pending_keys(self) -> set[tuple[str, int]]:
+        """Return the device serial and timestamp of each waiting utterance."""
+        return {(u.serial, u.timestamp) for u in self._pending.values()}
+
     def next_due_ms(self) -> int | None:
-        """Return when the next follow-up read is due (epoch ms)."""
-        return min(
-            (
-                u.timestamp + VOICE_SPEAKER_FOLLOWUP_S[u.next_check] * 1000
-                for u in self._pending.values()
-            ),
-            default=None,
-        )
+        """Return when the next follow-up read is due (epoch ms).
+
+        Checks due within VOICE_SPEAKER_COALESCE_MS of the first one share its
+        read, which waits for the last of them.
+        """
+        dues = [
+            int(u.timestamp + VOICE_SPEAKER_FOLLOWUP_S[u.next_check] * 1000)
+            for u in self._pending.values()
+        ]
+        if not dues:
+            return None
+        first = min(dues)
+        return max(due for due in dues if due <= first + VOICE_SPEAKER_COALESCE_MS)
+
+    def final_speaker(self, serial: str, timestamp: int) -> dict[str, Any] | None:
+        """Return the final speaker of a finished utterance, or None."""
+        return self._finished.get(utterance_key(serial, timestamp))
 
     def track(
         self,
@@ -410,14 +408,17 @@ class VoiceSpeakerTracker:
         """
         serial, timestamp = voice_record["serial"], int(voice_record["timestamp"])
         winner = find_record(records, serial, timestamp)
-        uid = utterance_id(winner) or _short_hash(f"{serial}#{timestamp}")
+        uid = utterance_key(serial, timestamp)
         speaker = (
             resolve_voice_speaker(winner, records, customer_id, now_ms)
             if winner is not None
             else _speaker(UNKNOWN)
         )
+        if uid in self._finished:
+            # Seen and final already: repeat its final speaker, fire nothing.
+            return {"utterance_id": uid, **self._finished[uid]}, []
         fields = {"utterance_id": uid, **speaker}
-        if uid in self._finished or uid in self._pending:
+        if uid in self._pending:
             return fields, []
         utterance = _Utterance(
             uid, serial, timestamp, voice_record.get("summary"), entity_id
@@ -467,7 +468,9 @@ class VoiceSpeakerTracker:
         self, utterance: _Utterance, speaker: dict[str, Any], now_ms: int
     ) -> dict[str, Any]:
         """Remember a final utterance and return its speaker event data."""
-        self._finished[utterance.utterance_id] = None
+        self._finished[utterance.utterance_id] = {
+            key: speaker[key] for key in SPEAKER_FIELDS
+        }
         while len(self._finished) > _REMEMBER_FINISHED:
             self._finished.popitem(last=False)
         named = speaker["speaker_status"] == NAMED

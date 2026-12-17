@@ -594,11 +594,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self,
                     hide_serial(self.device_serial_number),
                 )
+                change = event["last_called_change"]
+                if "speaker" in change or (
+                    change["timestamp"] != self._last_called_timestamp
+                ):
+                    # A read without the speaker keeps the one already known
+                    # for the same utterance.
+                    self._last_called_speaker = change.get("speaker")
                 self._last_called = True
-                self._last_called_timestamp = event["last_called_change"]["timestamp"]
-                self._last_called_summary = event["last_called_change"].get("summary")
-                self._last_called_response = event["last_called_change"].get("response")
-                self._last_called_speaker = event["last_called_change"].get("speaker")
+                self._last_called_timestamp = change["timestamp"]
+                self._last_called_summary = change.get("summary")
+                self._last_called_response = change.get("response")
                 if self.hass and self.schedule_update_ha_state:
                     self.schedule_update_ha_state()
                 _LOGGER.debug("[handle event] Updating notify targets")
