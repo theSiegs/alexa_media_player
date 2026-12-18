@@ -196,9 +196,12 @@ requests. Other Alexa Media Player functionality remains available.
 
 The **Report who spoke (Alexa Voice ID)** option is disabled by default. When
 enabled, voice command events carry the speaker Alexa Voice ID recognised (see
-[Events](#events)) and the last called Echo gets the attributes
-`last_called_person`, `last_called_person_type`, `last_called_person_id` and
-`last_called_speaker_status`. First names and adult/child types of the
+[Events](#events)) and each Echo gets the attributes `last_called_person`,
+`last_called_person_type`, `last_called_person_id` and
+`last_called_speaker_status` for its own last command, kept after another Echo
+becomes last called. The status is usually `pending` at first and turns
+`named` (or `ambiguous` / `unknown`) 25-110 seconds after the command, when
+Amazon names the voice. First names and adult/child types of the
 account's voice profiles then appear in Home Assistant events, attributes and
 history, visible to every Home Assistant user. While Amazon has not named the
 voice yet, the voice history is read again up to four times (30, 50, 75 and 110

@@ -610,8 +610,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 _LOGGER.debug("[handle event] Updating notify targets")
                 await self._update_notify_targets()
             else:
+                # Another Echo is last called: this one keeps the speaker of
+                # its own last command, which may still be named later.
                 self._last_called = False
-                self._last_called_speaker = None
             if self.hass and self.async_schedule_update_ha_state:
                 force_refresh = not is_http2_enabled(
                     self.hass, self._login.email, getattr(self._login, "url", None)

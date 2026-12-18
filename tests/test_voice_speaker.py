@@ -428,8 +428,12 @@ def test_speaker_event_updates_last_called_in_place():
     ]
     assert account["last_called"]["timestamp"] == NOW
     assert account["last_called"]["speaker"]["person_first_name"] == "Sam"
-    dispatch.assert_called_once()
-    change = dispatch.call_args.args[2]["voice_speaker_change"]
+    # Every Echo is told; each takes only its own utterance.
+    assert [
+        c.args[2]["voice_speaker_change"]["serialNumber"]
+        for c in dispatch.call_args_list
+    ] == ["KITCHEN", "DEN"]
+    change = dispatch.call_args_list[0].args[2]["voice_speaker_change"]
     assert change["serialNumber"] == "KITCHEN"
     assert change["timestamp"] == NOW
     assert change["speaker"]["speaker_status"] == "named"
@@ -754,7 +758,8 @@ def test_speaker_event_is_only_for_the_same_utterance():
     with patch.object(alexa_media, "async_dispatcher_send") as dispatch:
         alexa_media._fire_voice_speaker_events(hass, EMAIL, account, events)
     hass.bus.async_fire.assert_called_once()
-    dispatch.assert_not_called()
+    # The Echo is told and checks the timestamp itself; last_called is left alone.
+    dispatch.assert_called_once()
     assert account["last_called"] == last_called
 
 
@@ -820,7 +825,7 @@ async def test_entity_keeps_the_speaker_when_a_read_omits_it():
     assert client.extra_state_attributes["last_called_person"] is None
 
 
-async def test_entity_clears_the_speaker_when_another_echo_is_last_called():
+async def test_entity_keeps_its_speaker_when_another_echo_is_last_called():
     client = _client({CONF_VOICE_SPEAKER: True})
     client._last_called_speaker = SPEAKER
     client._last_called = True
@@ -831,8 +836,49 @@ async def test_entity_clears_the_speaker_when_another_echo_is_last_called():
         {"last_called_change": _poll(serialNumber="DEN", timestamp=NOW + 1)}
     )
     assert client._last_called is False
-    assert client.extra_state_attributes["last_called_person"] is None
-    assert client.extra_state_attributes["last_called_speaker_status"] is None
+    assert client.extra_state_attributes["last_called_person"] == "Sam"
+    assert client.extra_state_attributes["last_called_speaker_status"] == "named"
+
+
+async def test_entity_gets_its_late_speaker_after_another_echo_is_last_called():
+    """Amazon names the voice 25-110 s later; another Echo may be last called by then."""
+    client = _client({CONF_VOICE_SPEAKER: True})
+    client.async_schedule_update_ha_state = MagicMock()
+    client._update_notify_targets = AsyncMock()
+    client._app_device_list = []
+    client._last_called = True
+    client._last_called_timestamp = NOW
+    client._last_called_speaker = {
+        **SPEAKER,
+        "speaker_status": "pending",
+        "person_first_name": None,
+    }
+    await client._handle_event(
+        {"last_called_change": _poll(serialNumber="DEN", timestamp=NOW + 1)}
+    )
+    assert client.extra_state_attributes["last_called_speaker_status"] == "pending"
+    await client._handle_event(
+        {
+            "voice_speaker_change": {
+                "serialNumber": "KITCHEN",
+                "timestamp": NOW,
+                "speaker": SPEAKER,
+            }
+        }
+    )
+    assert client.extra_state_attributes["last_called_person"] == "Sam"
+    assert client.extra_state_attributes["last_called_speaker_status"] == "named"
+    # Another Echo's speaker is not taken.
+    await client._handle_event(
+        {
+            "voice_speaker_change": {
+                "serialNumber": "DEN",
+                "timestamp": NOW + 1,
+                "speaker": None,
+            }
+        }
+    )
+    assert client.extra_state_attributes["last_called_person"] == "Sam"
 
 
 # ----------------------------------------------------------- review: unload
