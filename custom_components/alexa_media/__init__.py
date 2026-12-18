@@ -795,7 +795,9 @@ def _fire_voice_speaker_events(
 
     The speaker of the current last_called utterance is updated in place: its
     timestamp does not change, so watchers of last_called_timestamp do not see
-    a second utterance.
+    a second utterance. Every Echo is told, since each keeps the speaker of its
+    own last command after another Echo becomes last called; an Echo only
+    takes a speaker for its own serial and last_called timestamp.
     """
     for event_data in events:
         _LOGGER.debug(
@@ -805,15 +807,14 @@ def _fire_voice_speaker_events(
             describe_speaker(event_data),
         )
         hass.bus.async_fire(EVENT_VOICE_SPEAKER, event_data=event_data)
+        speaker = attribute_fields(event_data)
         last_called = account.get("last_called")
-        if not (
+        if (
             isinstance(last_called, dict)
             and last_called.get("serialNumber") == event_data["serial"]
             and last_called.get("timestamp") == event_data["timestamp"]
         ):
-            continue
-        speaker = attribute_fields(event_data)
-        account["last_called"] = {**last_called, "speaker": speaker}
+            account["last_called"] = {**last_called, "speaker": speaker}
         async_dispatcher_send(
             hass,
             f"{DOMAIN}_{hide_email(email)}"[0:32],
