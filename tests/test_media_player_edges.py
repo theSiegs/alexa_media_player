@@ -23,6 +23,7 @@ import pytest
 from runtime_test_helpers import attach_account, install_account
 
 from custom_components.alexa_media import media_player as mp
+from custom_components.alexa_media import media_sessions as mp_sessions
 from custom_components.alexa_media.const import (
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
@@ -1371,7 +1372,14 @@ async def test_refresh_api_missing_state_returns_without_update():
 
     client.alexa_api.get_state = AsyncMock(side_effect=_get_state)
     client._media_title = "Keep me"
-    await client.refresh(_device(), skip_api=False, no_throttle=True)
+    # The fake login cannot serve AlexaPy's media session read: no sessions.
+    with patch.object(
+        mp_sessions.AlexaAPI,
+        "get_media_sessions",
+        AsyncMock(return_value=[]),
+        create=True,
+    ):
+        await client.refresh(_device(), skip_api=False, no_throttle=True)
     assert client._media_title == "Keep me"
     client.schedule_update_ha_state.assert_not_called()
 
